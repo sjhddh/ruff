@@ -389,10 +389,10 @@ struct PatternSuccessResult<'db> {
 
 /// Constrained type variables observed in the subjects of sibling patterns.
 ///
-/// A constrained type variable must use the same constraint everywhere. Pattern analysis expands
-/// variables observed by more than one sibling when at least one sibling tests its subject. This
-/// prevents a test in one pattern from selecting a different constraint than a test or capture in
-/// another pattern.
+/// A constrained type variable must use the same constraint everywhere. Binding analysis expands
+/// a variable when one sibling tests it and another sibling observes it, so a capture uses the
+/// specialization selected by the test. Narrowing the original subject is stricter: two siblings
+/// must test the variable before their shared specialization becomes a fact about the subject.
 #[derive(Default)]
 struct ConstrainedTypeVarObservations<'db> {
     typevars: SmallVec<[ConstrainedTypeVarObservation<'db>; 2]>,
@@ -402,6 +402,7 @@ struct ConstrainedTypeVarObservation<'db> {
     typevar: BoundTypeVarInstance<'db>,
     repeated: bool,
     tested: bool,
+    tested_by_multiple_siblings: bool,
 }
 
 impl<'db> ConstrainedTypeVarObservations<'db> {
@@ -422,6 +423,7 @@ impl<'db> ConstrainedTypeVarObservations<'db> {
                 .iter_mut()
                 .find(|observation| observation.typevar.is_same_typevar_as(db, typevar))
             {
+                observation.tested_by_multiple_siblings |= observation.tested && tested;
                 observation.repeated = true;
                 observation.tested |= tested;
             } else {
@@ -429,16 +431,21 @@ impl<'db> ConstrainedTypeVarObservations<'db> {
                     typevar,
                     repeated: false,
                     tested,
+                    tested_by_multiple_siblings: false,
                 });
             }
         }
     }
 
-    fn correlated(self) -> SmallVec<[BoundTypeVarInstance<'db>; 2]> {
+    fn correlated(self, mode: PatternAnalysisMode) -> SmallVec<[BoundTypeVarInstance<'db>; 2]> {
         self.typevars
             .into_iter()
             .filter_map(|observation| {
-                (observation.repeated && observation.tested).then_some(observation.typevar)
+                let correlated = match mode {
+                    PatternAnalysisMode::Bindings => observation.repeated && observation.tested,
+                    PatternAnalysisMode::SubjectOnly => observation.tested_by_multiple_siblings,
+                };
+                correlated.then_some(observation.typevar)
             })
             .collect()
     }
@@ -1922,10 +1929,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     observed_subject_ty,
                 );
             matched_subject_types.add_in_place(subject_result.matched_subject_ty);
-            self.merge_tested_typevars(
-                &mut tested_typevars,
-                subject_result.tested_typevars,
-            );
+            self.merge_tested_typevars(&mut tested_typevars, subject_result.tested_typevars);
             Self::merge_bindings(&mut bindings, alternative.bindings);
             previous_pattern = pattern;
         }
@@ -2547,7 +2551,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         // produce, without replacing the original type variable in successful bindings.
         let (mut result, observations) =
             self.analyze_pattern_subject_arms_impl(subject_ty, preservation, &analyze_arm);
-        let typevars = observations.correlated();
+        let typevars = observations.correlated(self.mode);
         let Some(expanded_subject_types) = self.expand_constrained_typevars(subject_ty, &typevars)
         else {
             return result;

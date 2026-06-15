@@ -1788,6 +1788,41 @@ def test_match_class_narrows_constrained_typevar_subject(value: ConstrainedPaylo
             # revealed: ConstrainedPayloadT@test_match_class_narrows_constrained_typevar_subject & TaggedPayload[Literal["int"], int]
             reveal_type(value)
 
+@final
+class SiblingA: ...
+
+@final
+class SiblingB: ...
+
+SiblingT = TypeVar("SiblingT", SiblingA, SiblingB)
+
+class SiblingPair(Generic[SiblingT]):
+    __match_args__ = ("left", "right")
+    left: SiblingT
+    right: SiblingT
+
+def test_one_class_child_does_not_narrow_subject(value: SiblingPair[SiblingT]) -> None:
+    match value:
+        case SiblingPair(SiblingA(), _):
+            reveal_type(value)  # revealed: SiblingPair[SiblingT@test_one_class_child_does_not_narrow_subject]
+
+def test_two_class_children_narrow_subject(value: SiblingPair[SiblingT]) -> None:
+    match value:
+        case SiblingPair(SiblingA(), SiblingA()):
+            # revealed: SiblingPair[SiblingT@test_two_class_children_narrow_subject] & SiblingPair[SiblingA]
+            reveal_type(value)
+
+def test_one_mapping_value_does_not_narrow_subject(value: dict[str, SiblingT]) -> None:
+    match value:
+        case {"left": SiblingA(), "right": _}:
+            reveal_type(value)  # revealed: dict[str, SiblingT@test_one_mapping_value_does_not_narrow_subject]
+
+def test_two_mapping_values_narrow_subject(value: dict[str, SiblingT]) -> None:
+    match value:
+        case {"left": SiblingA(), "right": SiblingA()}:
+            # revealed: dict[str, SiblingT@test_two_mapping_values_narrow_subject] & dict[str, SiblingA]
+            reveal_type(value)
+
 def test_match_class_or_pattern_narrows_subject(
     value: TaggedPayload[Literal["int"], int] | TaggedPayload[Literal["str"], str] | TaggedPayload[Literal["bool"], bool],
 ) -> None:
