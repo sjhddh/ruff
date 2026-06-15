@@ -35,9 +35,9 @@ pub(crate) use self::infer::{
 pub(crate) use self::iteration::extract_fixed_length_iterable_element_types;
 pub use self::known_instance::KnownInstanceType;
 pub(crate) use self::match_pattern::{
-    callable_pattern_type, definite_match_pattern_type, definite_sequence_pattern_type,
-    exact_sequence_pattern_type, mapping_pattern_type, sequence_pattern_type_builder,
-    singleton_pattern_type, starred_sequence_pattern_type,
+    callable_pattern_type, definite_match_pattern_type, definite_match_pattern_type_for_subject,
+    definite_sequence_pattern_type, exact_sequence_pattern_type, mapping_pattern_type,
+    sequence_pattern_type_builder, singleton_pattern_type, starred_sequence_pattern_type,
 };
 pub(crate) use self::relation_error::{ErrorContext, ErrorContextTree, ParameterDescription};
 use self::set_theoretic::KnownUnion;
@@ -6225,17 +6225,16 @@ impl<'db> Type<'db> {
             }),
 
             Type::TypeAlias(alias) => {
-                // Map a type variable used as an alias argument without expanding the alias, so
-                // recursive references keep the same specialization. If no argument changes, fall
-                // through so the substitution can still reach a free type variable in the body.
-                if let TypeMapping::ApplySpecialization(ApplySpecialization::Single(..)) =
-                    type_mapping
-                    && let Some(specialization) = alias.specialization(db)
+                // Keep a single substitution on the alias node so recursive references inherit it.
+                if let TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+                    typevar,
+                    replacement,
+                )) = type_mapping
                 {
-                    let mapped =
-                        specialization.apply_type_mapping_impl(db, type_mapping, &[], visitor);
-                    if mapped != specialization {
-                        return Type::TypeAlias(alias.apply_specialization(db, |_| mapped));
+                    if let Some(mapped) =
+                        alias.apply_single_typevar_substitution(db, *typevar, *replacement)
+                    {
+                        return Type::TypeAlias(mapped);
                     }
                 }
 
@@ -6286,7 +6285,7 @@ impl<'db> Type<'db> {
                         // will detect the cycle and return the fallback value.
                         let mapped = visitor.visit(db, self, type_mapping, || {
                             let value_type = alias.raw_value_type(db).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
-                            alias.apply_function_specialization(db, value_type).apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+                            alias.apply_specializations(db, value_type).apply_type_mapping_impl(db, type_mapping, tcx, visitor)
                         });
 
                         // If the type mapping does not result in any change to this type alias, keep the

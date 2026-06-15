@@ -391,6 +391,7 @@ class AliasA: ...
 class AliasB: ...
 
 AliasT = TypeVar("AliasT", AliasA, AliasB)
+OtherAliasT = TypeVar("OtherAliasT", AliasA, AliasB)
 
 type Pair[T] = tuple[T, T]
 type Tree[T] = T | tuple[Tree[T], Tree[T]]
@@ -452,6 +453,51 @@ def test_generic_alias_body_preserves_outer_typevar_correlation(seed: AliasT) ->
                 raise ValueError
 
     return inner(((0, seed), (0, seed)))
+
+def test_generic_alias_argument_and_body_share_outer_typevar(seed: AliasT) -> AliasB:
+    type Box[X] = tuple[X, AliasT]
+
+    def inner(value: Box[AliasT]) -> AliasB:
+        match value:
+            case [AliasA() as item, AliasB()]:
+                # The alias argument and captured type variable have the same specialization.
+                reveal_type(item)  # revealed: Never
+                return item
+            case _:
+                raise ValueError
+
+    return inner((seed, seed))
+
+def test_recursive_alias_body_preserves_outer_typevar_correlation(seed: AliasT) -> AliasB:
+    type Tree = AliasT | tuple[Tree, Tree]
+
+    def inner(value: tuple[Tree, Tree]) -> AliasB:
+        match value:
+            case ([AliasA() as item, _], [AliasB(), _]):
+                # Recursive references retain the specialization captured by the alias body.
+                reveal_type(item)  # revealed: Never
+                return item
+            case _:
+                raise ValueError
+
+    return inner(((seed, seed), (seed, seed)))
+
+def test_alias_body_preserves_multiple_outer_typevars(
+    left: AliasT,
+    right: OtherAliasT,
+) -> AliasB:
+    type Pair = tuple[AliasT, OtherAliasT, AliasT, OtherAliasT]
+
+    def inner(value: Pair) -> AliasB:
+        match value:
+            case [AliasA(), AliasA(), AliasB() as item, AliasB()]:
+                # Each captured type variable uses one specialization throughout the alias.
+                reveal_type(item)  # revealed: Never
+                return item
+            case _:
+                raise ValueError
+
+    return inner((left, right, left, right))
 ```
 
 ## Pattern aliases
@@ -497,6 +543,24 @@ def test_match_sequence_as_pattern_excludes_previous_cases(
             pass
         case [int() as item, _]:
             reveal_type(item)  # revealed: Literal[2]
+
+def test_match_alias_excludes_cross_type_equal_values(
+    value: Literal[True, 1, 2],
+) -> None:
+    match value:
+        case 1:
+            pass
+        case _ as item:
+            # Both `True` and `1` compare equal to the first pattern.
+            reveal_type(item)  # revealed: Literal[2]
+
+def test_ordered_or_alias_excludes_cross_type_equal_values(
+    value: tuple[Literal[True], str] | tuple[Literal[2], bytes],
+) -> None:
+    match value:
+        case [1, *item] | [item, _]:
+            # The first alternative consumes the `Literal[True]` tuple.
+            reveal_type(item)  # revealed: list[str] | Literal[2]
 ```
 
 ## Ordered `or`-pattern bindings
@@ -727,6 +791,7 @@ def test_repeated_constrained_typevar_uses_one_constraint(
     match value:
         case [BoundA() as item, BoundB()]:
             # This branch is impossible: both occurrences use the same constraint.
+            reveal_type(item)  # revealed: Never
             return item
         case _:
             raise ValueError
@@ -770,6 +835,7 @@ def test_nested_repeated_constrained_typevar_uses_one_constraint(
     match value:
         case [[BoundA() as item], [BoundB()]]:
             # This branch is impossible even though the repeated type variable is nested.
+            reveal_type(item)  # revealed: Never
             return item
         case _:
             raise ValueError

@@ -4,7 +4,7 @@ use crate::{
     Db,
     types::{
         ApplyTypeMappingVisitor, BoundTypeVarInstance, GenericContext, Type, TypeContext,
-        TypeMapping, TypeVarVariance, definition_expression_type,
+        TypeMapping, TypeVarVariance, any_over_type, definition_expression_type,
         display::qualified_name_components_from_scope,
         generics::{ApplySpecialization, Specialization},
         variance::VarianceInferable,
@@ -29,6 +29,9 @@ pub struct PEP695TypeAliasType<'db> {
     rhs_scope: ScopeId<'db>,
 
     pub(super) specialization: Option<Specialization<'db>>,
+
+    /// Substitutions for type variables captured from enclosing generic scopes.
+    captured_specialization: Option<Specialization<'db>>,
 }
 
 // The Salsa heap is tracked separately.
@@ -52,7 +55,7 @@ impl<'db> PEP695TypeAliasType<'db> {
 
     /// The RHS type of a PEP-695 style type alias with specialization applied.
     pub(crate) fn value_type(self, db: &'db dyn Db) -> Type<'db> {
-        self.apply_function_specialization(db, self.raw_value_type(db))
+        self.apply_specializations(db, self.raw_value_type(db))
     }
 
     /// The RHS type of a PEP-695 style type alias with *no* specialization applied.
@@ -73,7 +76,17 @@ impl<'db> PEP695TypeAliasType<'db> {
         definition_expression_type(db, definition, &type_alias_stmt_node.node(&module).value)
     }
 
-    fn apply_function_specialization(self, db: &'db dyn Db, ty: Type<'db>) -> Type<'db> {
+    fn apply_specializations(self, db: &'db dyn Db, mut ty: Type<'db>) -> Type<'db> {
+        if let Some(captured) = self.captured_specialization(db) {
+            for (typevar, replacement) in captured
+                .generic_context(db)
+                .variables(db)
+                .zip(captured.types(db).iter().copied())
+            {
+                ty = ty.substitute_one_typevar(db, typevar, replacement);
+            }
+        }
+
         if let Some(generic_context) = self.generic_context(db) {
             let specialization = self
                 .specialization(db)
@@ -119,6 +132,7 @@ impl<'db> PEP695TypeAliasType<'db> {
                     self.name(db),
                     self.rhs_scope(db),
                     Some(specialization),
+                    self.captured_specialization(db),
                 )
             }
         }
@@ -126,6 +140,85 @@ impl<'db> PEP695TypeAliasType<'db> {
 
     pub(crate) fn is_specialized(self, db: &'db dyn Db) -> bool {
         self.specialization(db).is_some()
+    }
+
+    /// Preserve a substitution on this alias node when it affects an explicit argument or a type
+    /// variable captured by the alias body.
+    pub(crate) fn apply_single_typevar_substitution(
+        self,
+        db: &'db dyn Db,
+        typevar: BoundTypeVarInstance<'db>,
+        replacement: Type<'db>,
+    ) -> Option<Self> {
+        let mapping =
+            TypeMapping::ApplySpecialization(ApplySpecialization::Single(typevar, replacement));
+        let specialization = self
+            .specialization(db)
+            .map(|specialization| specialization.apply_type_mapping(db, &mapping));
+
+        let captures_typevar = self
+            .generic_context(db)
+            .is_none_or(|context| !context.contains(db, typevar.identity(db)))
+            && any_over_type(
+                db,
+                self.raw_value_type(db),
+                false,
+                |ty| matches!(ty, Type::TypeVar(candidate) if candidate.is_same_typevar_as(db, typevar)),
+            );
+
+        let captured_specialization = if captures_typevar {
+            match self.captured_specialization(db) {
+                Some(captured) if captured.get(db, typevar).is_some() => Some(captured),
+                Some(captured) => {
+                    let variables = captured
+                        .generic_context(db)
+                        .variables(db)
+                        .chain(std::iter::once(typevar))
+                        .collect::<Vec<_>>();
+                    let replacements = captured
+                        .types(db)
+                        .iter()
+                        .map(|ty| ty.substitute_one_typevar(db, typevar, replacement))
+                        .chain(std::iter::once(replacement))
+                        .collect::<Vec<_>>();
+                    Some(
+                        GenericContext::from_typevar_instances(db, variables)
+                            .specialize(db, replacements),
+                    )
+                }
+                None => Some(
+                    GenericContext::from_typevar_instances(db, [typevar])
+                        .specialize(db, &[replacement]),
+                ),
+            }
+        } else {
+            self.captured_specialization(db)
+        };
+
+        let substitution_is_represented = specialization != self.specialization(db)
+            || captures_typevar
+            || self
+                .captured_specialization(db)
+                .is_some_and(|captured| captured.get(db, typevar).is_some());
+        if !substitution_is_represented {
+            return None;
+        }
+
+        Some(
+            if specialization == self.specialization(db)
+                && captured_specialization == self.captured_specialization(db)
+            {
+                self
+            } else {
+                Self::new(
+                    db,
+                    self.name(db),
+                    self.rhs_scope(db),
+                    specialization,
+                    captured_specialization,
+                )
+            },
+        )
     }
 
     #[salsa::tracked(cycle_initial=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
@@ -278,10 +371,24 @@ impl<'db> TypeAliasType<'db> {
         }
     }
 
-    pub(super) fn apply_function_specialization(self, db: &'db dyn Db, ty: Type<'db>) -> Type<'db> {
+    pub(super) fn apply_specializations(self, db: &'db dyn Db, ty: Type<'db>) -> Type<'db> {
         match self {
-            TypeAliasType::PEP695(type_alias) => type_alias.apply_function_specialization(db, ty),
+            TypeAliasType::PEP695(type_alias) => type_alias.apply_specializations(db, ty),
             TypeAliasType::ManualPEP695(_) => ty,
+        }
+    }
+
+    pub(crate) fn apply_single_typevar_substitution(
+        self,
+        db: &'db dyn Db,
+        typevar: BoundTypeVarInstance<'db>,
+        replacement: Type<'db>,
+    ) -> Option<Self> {
+        match self {
+            TypeAliasType::PEP695(alias) => alias
+                .apply_single_typevar_substitution(db, typevar, replacement)
+                .map(TypeAliasType::PEP695),
+            TypeAliasType::ManualPEP695(_) => None,
         }
     }
 

@@ -1836,6 +1836,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &type_alias.name.as_name_expr().unwrap().id,
                 rhs_scope,
                 None,
+                None,
             )),
         ));
 
