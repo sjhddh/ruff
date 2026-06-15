@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry, hash_map::Entry
 use crate::Db;
 use crate::reachability::{narrow_type_by_constraint, type_narrowed_by_previous_patterns};
 use crate::subscript::PyIndex;
+use crate::types::cyclic::ActiveRecursionDetector;
 use crate::types::function::KnownFunction;
 use crate::types::infer::{ExpressionInference, infer_same_file_expression_type};
 use crate::types::special_form::TypeQualifier;
@@ -38,7 +39,7 @@ use ruff_python_stdlib::identifiers::is_identifier;
 use super::UnionType;
 use super::enums::enum_metadata;
 use super::equality::{evaluate_type_equality, evaluate_type_inequality, may_compare_equal};
-use super::visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion_guard};
+use super::visitor::{TypeKind, TypeVisitor, walk_non_atomic_type};
 use itertools::Itertools;
 use ruff_python_ast as ast;
 use ruff_python_ast::{BoolOp, ExprBoolOp};
@@ -1924,11 +1925,13 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     ///
     /// A constrained type variable chooses one constraint for every occurrence. For example,
     /// `tuple[T, T]` for `T = TypeVar("T", A, B)` expands to `tuple[A, A] | tuple[B, B]`, not the
-    /// Cartesian product of independently expanding each tuple element. A bounded type variable is
-    /// deliberately not substituted here because it can specialize to its union bound itself.
+    /// Cartesian product of independently expanding each tuple element. A variable that occurs only
+    /// once does not correlate separate matched values, so expanding it adds no precision. A bounded
+    /// type variable is deliberately not substituted here because it can specialize to its union
+    /// bound itself.
     ///
-    /// Return `None` if there are no constrained type variables or if expanding all of them would
-    /// exceed [`MAX_CONSTRAINED_TYPEVAR_EXPANSIONS`]. In either case, the caller keeps the
+    /// Return `None` if there are no repeated constrained type variables or if expanding all of them
+    /// would exceed [`MAX_CONSTRAINED_TYPEVAR_EXPANSIONS`]. In either case, the caller keeps the
     /// conservative result computed from the original subject type.
     fn expand_constrained_typevars(
         &self,
@@ -1936,8 +1939,8 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     ) -> Option<SmallVec<[Type<'db>; 2]>> {
         #[derive(Default)]
         struct ConstrainedTypeVars<'db> {
-            typevars: RefCell<SmallVec<[BoundTypeVarInstance<'db>; 2]>>,
-            recursion_guard: TypeCollector<'db>,
+            typevars: RefCell<SmallVec<[(BoundTypeVarInstance<'db>, bool); 2]>>,
+            recursion_guard: ActiveRecursionDetector<Type<'db>>,
         }
 
         impl<'db> TypeVisitor<'db> for ConstrainedTypeVars<'db> {
@@ -1950,14 +1953,18 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 db: &'db dyn Db,
                 bound_typevar: BoundTypeVarInstance<'db>,
             ) {
-                if bound_typevar.typevar(db).constraints(db).is_some()
-                    && !self
-                        .typevars
-                        .borrow()
-                        .iter()
-                        .any(|existing| existing.is_same_typevar_as(db, bound_typevar))
+                if bound_typevar.typevar(db).constraints(db).is_none() {
+                    return;
+                }
+
+                let mut typevars = self.typevars.borrow_mut();
+                if let Some((_, repeated)) = typevars
+                    .iter_mut()
+                    .find(|(existing, _)| existing.is_same_typevar_as(db, bound_typevar))
                 {
-                    self.typevars.borrow_mut().push(bound_typevar);
+                    *repeated = true;
+                } else {
+                    typevars.push((bound_typevar, false));
                 }
             }
 
@@ -1968,14 +1975,26 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             }
 
             fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
-                walk_type_with_recursion_guard(db, ty, self, &self.recursion_guard);
+                self.recursion_guard.visit(
+                    &ty,
+                    || {},
+                    || match TypeKind::from(ty) {
+                        TypeKind::Atomic => {}
+                        TypeKind::NonAtomic(ty) => walk_non_atomic_type(db, ty, self),
+                    },
+                );
             }
         }
 
         let collector = ConstrainedTypeVars::default();
         collector.visit_type(self.db, subject_ty);
 
-        let typevars = collector.typevars.into_inner();
+        let typevars: SmallVec<[_; 2]> = collector
+            .typevars
+            .into_inner()
+            .into_iter()
+            .filter_map(|(typevar, repeated)| repeated.then_some(typevar))
+            .collect();
         if typevars.is_empty() {
             return None;
         }

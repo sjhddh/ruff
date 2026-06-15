@@ -707,6 +707,21 @@ def test_repeated_bounded_typevar_can_match_different_union_members(
         case _:
             raise ValueError
 
+def test_independent_constrained_typevars_do_not_expand(
+    value: tuple[
+        IndependentChoice0T,
+        IndependentChoice1T,
+        IndependentChoice2T,
+        IndependentChoice3T,
+        IndependentChoice4T,
+        IndependentChoice5T,
+    ],
+) -> None:
+    match value:
+        case [first, *_]:
+            # revealed: IndependentChoice0T@test_independent_constrained_typevars_do_not_expand
+            reveal_type(first)
+
 def test_large_independent_constrained_typevar_product_falls_back(
     value: tuple[
         IndependentChoice0T,
