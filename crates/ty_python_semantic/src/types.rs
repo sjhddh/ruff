@@ -6225,20 +6225,18 @@ impl<'db> Type<'db> {
             }),
 
             Type::TypeAlias(alias) => {
-                // A single substitution can target a type variable used as an argument to a
-                // generic alias. Map that argument without expanding the alias so recursive
-                // references keep the same specialization.
+                // Map a type variable used as an alias argument without expanding the alias, so
+                // recursive references keep the same specialization. If no argument changes, fall
+                // through so the substitution can still reach a free type variable in the body.
                 if let TypeMapping::ApplySpecialization(ApplySpecialization::Single(..)) =
                     type_mapping
                     && let Some(specialization) = alias.specialization(db)
                 {
                     let mapped =
                         specialization.apply_type_mapping_impl(db, type_mapping, &[], visitor);
-                    return if mapped == specialization {
-                        self
-                    } else {
-                        Type::TypeAlias(alias.apply_specialization(db, |_| mapped))
-                    };
+                    if mapped != specialization {
+                        return Type::TypeAlias(alias.apply_specialization(db, |_| mapped));
+                    }
                 }
 
                 match type_mapping {

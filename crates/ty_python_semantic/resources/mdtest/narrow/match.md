@@ -439,6 +439,19 @@ def test_nested_recursive_alias_preserves_constrained_typevar_correlation(
         case _:
             raise ValueError
 
+def test_generic_alias_body_preserves_outer_typevar_correlation(seed: AliasT) -> AliasB:
+    type Box[X] = tuple[X, AliasT]
+
+    def inner(value: tuple[Box[int], Box[int]]) -> AliasB:
+        match value:
+            case ([_, AliasA() as item], [_, AliasB()]):
+                # The alias body captures the same outer type variable in both tuples.
+                reveal_type(item)  # revealed: Never
+                return item
+            case _:
+                raise ValueError
+
+    return inner(((0, seed), (0, seed)))
 ```
 
 ## Pattern aliases
