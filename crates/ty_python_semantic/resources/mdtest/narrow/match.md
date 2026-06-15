@@ -416,6 +416,28 @@ def test_recursive_alias_preserves_constrained_typevar_correlation(
             return item
         case _:
             raise ValueError
+
+def test_union_wrapped_recursive_alias_preserves_constrained_typevar_correlation(
+    value: Tree[AliasT] | str,
+) -> AliasB:
+    match value:
+        case [AliasA() as item, AliasB()]:
+            # The recursive alias keeps one specialization inside the outer union.
+            reveal_type(item)  # revealed: Never
+            return item
+        case _:
+            raise ValueError
+
+def test_nested_recursive_alias_preserves_constrained_typevar_correlation(
+    value: tuple[Tree[AliasT], Tree[AliasT]],
+) -> AliasB:
+    match value:
+        case [[AliasA() as item, _], [AliasB(), _]]:
+            # Both trees have the same specialization, so this branch is impossible.
+            reveal_type(item)  # revealed: Never
+            return item
+        case _:
+            raise ValueError
 ```
 
 ## Pattern aliases
@@ -716,12 +738,53 @@ def test_repeated_constrained_typevar_refines_sibling_capture(
         case _:
             raise ValueError
 
+def test_wildcard_preserves_repeated_typevar_constraint(
+    value: tuple[BoundChoiceT, BoundChoiceT],
+) -> tuple[BoundA, BoundA]:
+    match value:
+        case [BoundA(), _] as whole:
+            # The wildcard is part of the same tuple, so it has the specialization selected by the
+            # first element.
+            return whole
+        case _:
+            raise ValueError
+
 def test_nested_repeated_constrained_typevar_uses_one_constraint(
     value: tuple[list[BoundChoiceT], list[BoundChoiceT]],
 ) -> BoundB:
     match value:
         case [[BoundA() as item], [BoundB()]]:
             # This branch is impossible even though the repeated type variable is nested.
+            return item
+        case _:
+            raise ValueError
+
+def test_only_tested_nested_typevar_is_expanded(
+    value: tuple[
+        tuple[
+            BoundChoiceT,
+            IndependentChoice0T,
+            IndependentChoice1T,
+            IndependentChoice2T,
+            IndependentChoice3T,
+            IndependentChoice4T,
+            IndependentChoice5T,
+        ],
+        tuple[
+            BoundChoiceT,
+            IndependentChoice0T,
+            IndependentChoice1T,
+            IndependentChoice2T,
+            IndependentChoice3T,
+            IndependentChoice4T,
+            IndependentChoice5T,
+        ],
+    ],
+) -> BoundB:
+    match value:
+        case ([BoundA() as item, *_], [BoundB(), *_]):
+            # The other type variables are not tested and do not consume the expansion limit.
+            reveal_type(item)  # revealed: Never
             return item
         case _:
             raise ValueError

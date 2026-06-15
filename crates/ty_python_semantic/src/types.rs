@@ -6225,6 +6225,22 @@ impl<'db> Type<'db> {
             }),
 
             Type::TypeAlias(alias) => {
+                // A single substitution can target a type variable used as an argument to a
+                // generic alias. Map that argument without expanding the alias so recursive
+                // references keep the same specialization.
+                if let TypeMapping::ApplySpecialization(ApplySpecialization::Single(..)) =
+                    type_mapping
+                    && let Some(specialization) = alias.specialization(db)
+                {
+                    let mapped =
+                        specialization.apply_type_mapping_impl(db, type_mapping, &[], visitor);
+                    return if mapped == specialization {
+                        self
+                    } else {
+                        Type::TypeAlias(alias.apply_specialization(db, |_| mapped))
+                    };
+                }
+
                 match type_mapping {
                     // For EagerExpansion, expand the raw value type. This path relies on Salsa's cycle
                     // detection rather than the visitor's cycle detection, because the visitor tracks
