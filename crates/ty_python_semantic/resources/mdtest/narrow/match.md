@@ -515,6 +515,9 @@ Binding an entire pattern with `as` keeps the subject's original type variable. 
 constraints can match, the binding also keeps the sequence shape established by the pattern. For a
 tuple, successful child patterns can also refine the types at fixed indices.
 
+Checking every correlated specialization can grow exponentially. When the combinations exceed a
+fixed limit, pattern bindings keep the conservative unexpanded types.
+
 ```py
 from typing import final, Literal, TypeVar
 
@@ -523,6 +526,9 @@ class BoundA: ...
 
 @final
 class BoundB: ...
+
+@final
+class BoundC: ...
 
 BoundChoiceT = TypeVar("BoundChoiceT", BoundA, BoundB)
 
@@ -534,12 +540,11 @@ IndependentChoice2T = TypeVar("IndependentChoice2T", BoundA, BoundB)
 IndependentChoice3T = TypeVar("IndependentChoice3T", BoundA, BoundB)
 IndependentChoice4T = TypeVar("IndependentChoice4T", BoundA, BoundB)
 IndependentChoice5T = TypeVar("IndependentChoice5T", BoundA, BoundB)
-IndependentChoice6T = TypeVar("IndependentChoice6T", BoundA, BoundB)
-IndependentChoice7T = TypeVar("IndependentChoice7T", BoundA, BoundB)
-IndependentChoice8T = TypeVar("IndependentChoice8T", BoundA, BoundB)
-IndependentChoice9T = TypeVar("IndependentChoice9T", BoundA, BoundB)
-IndependentChoice10T = TypeVar("IndependentChoice10T", BoundA, BoundB)
-IndependentChoice11T = TypeVar("IndependentChoice11T", BoundA, BoundB)
+
+ExpansionChoice0T = TypeVar("ExpansionChoice0T", BoundA, BoundB, BoundC)
+ExpansionChoice1T = TypeVar("ExpansionChoice1T", BoundA, BoundB, BoundC)
+ExpansionChoice2T = TypeVar("ExpansionChoice2T", BoundA, BoundB, BoundC)
+ExpansionChoice3T = TypeVar("ExpansionChoice3T", BoundA, BoundB, BoundC)
 
 BoundSequenceT = TypeVar("BoundSequenceT", bound=tuple[object])
 ConstrainedSequenceT = TypeVar(
@@ -722,25 +727,23 @@ def test_independent_constrained_typevars_do_not_expand(
             # revealed: IndependentChoice0T@test_independent_constrained_typevars_do_not_expand
             reveal_type(first)
 
-def test_large_independent_constrained_typevar_product_falls_back(
+def test_large_correlated_constrained_typevar_product_falls_back(
     value: tuple[
-        IndependentChoice0T,
-        IndependentChoice1T,
-        IndependentChoice2T,
-        IndependentChoice3T,
-        IndependentChoice4T,
-        IndependentChoice5T,
-        IndependentChoice6T,
-        IndependentChoice7T,
-        IndependentChoice8T,
-        IndependentChoice9T,
-        IndependentChoice10T,
-        IndependentChoice11T,
+        ExpansionChoice0T,
+        ExpansionChoice0T,
+        ExpansionChoice1T,
+        ExpansionChoice1T,
+        ExpansionChoice2T,
+        ExpansionChoice2T,
+        ExpansionChoice3T,
+        ExpansionChoice3T,
     ],
-) -> int:
+) -> None:
     match value:
-        case [*items]:
-            return len(items)
+        case [BoundA(), first, BoundA(), _, BoundA(), _, BoundA(), _]:
+            # The 81 possible combinations exceed the expansion limit.
+            # revealed: ExpansionChoice0T@test_large_correlated_constrained_typevar_product_falls_back
+            reveal_type(first)
 ```
 
 ## Indirect class patterns
