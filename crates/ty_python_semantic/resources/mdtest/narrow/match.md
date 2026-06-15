@@ -1048,14 +1048,27 @@ keeps the subject's original generic type or type variable.
 
 ```py
 from dataclasses import dataclass
-from typing import Generic, NamedTuple, TypeVar
+from typing import Generic, NamedTuple, TypeVar, final
 
 T = TypeVar("T")
 ClassChoiceT = TypeVar("ClassChoiceT", int, str)
 
+@final
+class ClassPatternA: ...
+
+@final
+class ClassPatternB: ...
+
+ClassCorrelationT = TypeVar("ClassCorrelationT", ClassPatternA, ClassPatternB)
+
 class PatternBox(Generic[T]):
     __match_args__ = ("value",)
     value: T
+
+class PatternPair(Generic[T]):
+    __match_args__ = ("left", "right")
+    left: T
+    right: T
 
 class IndirectCapture:
     value: int
@@ -1073,6 +1086,17 @@ def test_class_attribute_or_alias_preserves_typevar(
     match value:
         case PatternBox(value=(int() as item) | (str() as item)):
             reveal_type(item)  # revealed: ClassChoiceT@test_class_attribute_or_alias_preserves_typevar
+            return item
+        case _:
+            raise AssertionError
+
+def test_class_attributes_use_one_typevar_constraint(
+    value: PatternPair[ClassCorrelationT],
+) -> ClassPatternB:
+    match value:
+        case PatternPair(ClassPatternA() as item, ClassPatternB()):
+            # Both attributes have the same specialization, so this branch is impossible.
+            reveal_type(item)  # revealed: Never
             return item
         case _:
             raise AssertionError
@@ -1380,11 +1404,19 @@ absent because a custom `get` method may accept a broader set of keys. `**rest` 
 
 ```py
 from collections.abc import Iterator, Mapping
-from typing import Literal, overload, Protocol, TypeVar
+from typing import Literal, overload, Protocol, TypeVar, final
 
 MappingValueT = TypeVar("MappingValueT")
 MappingChoiceT = TypeVar("MappingChoiceT", int, str)
 Default = TypeVar("Default")
+
+@final
+class MappingPatternA: ...
+
+@final
+class MappingPatternB: ...
+
+MappingCorrelationT = TypeVar("MappingCorrelationT", MappingPatternA, MappingPatternB)
 
 def test_match_mapping_bindings(value: Mapping[str, MappingValueT]) -> MappingValueT:
     match value:
@@ -1402,6 +1434,17 @@ def test_mapping_value_or_alias_preserves_typevar(
     match value:
         case {"item": (int() as item) | (str() as item)}:
             reveal_type(item)  # revealed: MappingChoiceT@test_mapping_value_or_alias_preserves_typevar
+            return item
+        case _:
+            raise AssertionError
+
+def test_mapping_values_use_one_typevar_constraint(
+    value: dict[str, MappingCorrelationT],
+) -> MappingPatternB:
+    match value:
+        case {"left": MappingPatternA() as item, "right": MappingPatternB()}:
+            # Both values have the same specialization, so this branch is impossible.
+            reveal_type(item)  # revealed: Never
             return item
         case _:
             raise AssertionError
@@ -2485,7 +2528,8 @@ def match_named_expression_subject_capture(value: tuple[int]) -> None:
 
 Pattern captures can affect the type of a later match subject, including through a loop or a
 function defined before the capture. Direct, sequence, class, and match-self captures resolve to a
-concrete type. A mapping capture conservatively retains `Unknown` from cycle recovery.
+concrete type. A mapping capture whose type depends on itself through a loop currently also retains
+`Unknown`.
 
 ```py
 def match_loop_carried_capture(flag: bool, x: int) -> None:
@@ -2516,6 +2560,7 @@ def match_loop_carried_mapping_capture(flag: bool) -> None:
     while flag:
         match x:
             case {"value": x}:
+                # TODO: The successful mapping pattern always binds an int, so this should be int.
                 reveal_type(x)  # revealed: int | Unknown
 
 def match_loop_carried_match_self_capture(flag: bool, x: int) -> None:
