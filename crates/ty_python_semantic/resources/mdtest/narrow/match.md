@@ -1101,6 +1101,16 @@ def test_class_attributes_use_one_typevar_constraint(
         case _:
             raise AssertionError
 
+def test_class_wildcard_preserves_repeated_typevar_constraint(
+    value: PatternPair[ClassCorrelationT],
+) -> PatternPair[ClassPatternA]:
+    match value:
+        case PatternPair(ClassPatternA(), _) as whole:
+            # Both attributes use the specialization selected by the first pattern.
+            return whole
+        case _:
+            raise AssertionError
+
 def test_match_indirect_class_keyword_capture(
     value: object,
     CapturePattern: type[IndirectCapture],
@@ -1446,6 +1456,16 @@ def test_mapping_values_use_one_typevar_constraint(
             # Both values have the same specialization, so this branch is impossible.
             reveal_type(item)  # revealed: Never
             return item
+        case _:
+            raise AssertionError
+
+def test_mapping_wildcard_preserves_repeated_typevar_constraint(
+    value: dict[str, MappingCorrelationT],
+) -> dict[str, MappingPatternA]:
+    match value:
+        case {"left": MappingPatternA(), "right": _} as whole:
+            # Both values use the specialization selected by the first pattern.
+            return whole
         case _:
             raise AssertionError
 
