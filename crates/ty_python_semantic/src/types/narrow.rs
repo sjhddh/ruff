@@ -1552,10 +1552,10 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     ) -> PatternSuccessResult<'db> {
         match pattern {
             PatternPredicateKind::Class(kind) => {
-                self.analyze_successful_class_pattern(kind, subject_ty)
+                self.analyze_successful_class_pattern(kind, subject_ty, observed_subject_ty)
             }
             PatternPredicateKind::Mapping(kind) => {
-                self.analyze_successful_mapping_pattern(kind, subject_ty)
+                self.analyze_successful_mapping_pattern(kind, subject_ty, observed_subject_ty)
             }
             PatternPredicateKind::Sequence(kind) => {
                 self.analyze_successful_sequence_pattern(kind, subject_ty, observed_subject_ty)
@@ -1668,11 +1668,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 } else {
                     observed_subject_ty
                 };
-                Some(analyzer.analyze_successful_or_pattern_arm(
-                    patterns,
-                    arm_ty,
-                    observed_arm_ty,
-                ))
+                Some(analyzer.analyze_successful_or_pattern_arm(patterns, arm_ty, observed_arm_ty))
             },
         )
     }
@@ -1860,6 +1856,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         &self,
         kind: &ClassPatternPredicateKind<'db>,
         subject_ty: Type<'db>,
+        observed_subject_ty: Type<'db>,
     ) -> PatternSuccessResult<'db> {
         let class_expr_ty =
             infer_same_file_expression_type(self.db, kind.class, TypeContext::default());
@@ -1875,10 +1872,16 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 kind.positional.len(),
             ),
         };
+        let input_subject_ty = subject_ty;
         self.analyze_pattern_subject_arms(
             subject_ty,
             OriginalSubjectPreservation::EquivalentTypes,
             |analyzer, original_subject_ty, subject_ty, observations| {
+                let observed_subject_ty = if observed_subject_ty == input_subject_ty {
+                    original_subject_ty
+                } else {
+                    observed_subject_ty
+                };
                 let narrowed_subject_ty = analyzer.filter_class_pattern_subject_type(
                     context.class,
                     context.class_ty,
@@ -1893,41 +1896,42 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     &context,
                     narrowed_subject_ty,
                 )?;
-                let original_arguments = if original_subject_ty == subject_ty {
+                let observed_arguments = if observed_subject_ty == subject_ty {
                     None
                 } else {
-                    let original_subject_ty = analyzer.filter_class_pattern_subject_type(
+                    let observed_subject_ty = analyzer.filter_class_pattern_subject_type(
                         context.class,
                         context.class_ty,
-                        original_subject_ty,
+                        observed_subject_ty,
                     );
-                    analyzer.class_pattern_arguments_for_arm(kind, &context, original_subject_ty)
+                    analyzer.class_pattern_arguments_for_arm(kind, &context, observed_subject_ty)
                 };
-                let observed_arguments = original_arguments.as_ref().unwrap_or(&arguments);
-                for (pattern, argument) in kind
-                    .positional
-                    .iter()
-                    .chain(kind.keywords.iter().map(|keyword| &keyword.pattern))
-                    .zip(observed_arguments)
-                {
-                    if Self::pattern_observes_subject(pattern) {
-                        observations.observe_subject_type(
-                            analyzer.db,
-                            argument.ty,
-                            Self::pattern_tests_subject(pattern),
-                        );
-                    }
-                }
+                let observed_arguments = observed_arguments.as_ref().unwrap_or(&arguments);
                 let mut matched_subject_ty = narrowed_subject_ty;
                 let mut stable_subject_ty = narrowed_subject_ty;
                 let mut bindings = BTreeMap::new();
-                for (pattern, argument) in kind
+                let mut tested_typevars = analyzer.tested_subject_typevars(observed_subject_ty);
+                for ((pattern, argument), observed_argument) in kind
                     .positional
                     .iter()
                     .chain(kind.keywords.iter().map(|keyword| &keyword.pattern))
-                    .zip(arguments)
+                    .zip(&arguments)
+                    .zip(observed_arguments)
                 {
-                    let mut child = analyzer.analyze_successful_pattern(pattern, argument.ty);
+                    let mut child = analyzer.analyze_successful_pattern_with_observed_subject(
+                        pattern,
+                        argument.ty,
+                        observed_argument.ty,
+                    );
+                    observations.observe_subject_type(
+                        analyzer.db,
+                        observed_argument.ty,
+                        &child.tested_typevars,
+                    );
+                    analyzer.merge_tested_typevars(
+                        &mut tested_typevars,
+                        child.tested_typevars.iter().copied(),
+                    );
                     if child.matched_subject_ty.is_never() {
                         return None;
                     }
@@ -1944,6 +1948,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     matched_subject_ty,
                     stable_subject_ty,
                     bindings,
+                    tested_typevars,
                 })
             },
         )
@@ -2029,6 +2034,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         &self,
         kind: &MappingPatternPredicateKind<'db>,
         subject_ty: Type<'db>,
+        observed_subject_ty: Type<'db>,
     ) -> PatternSuccessResult<'db> {
         let key_types: Vec<_> = kind
             .entries
@@ -2037,10 +2043,16 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 infer_same_file_expression_type(self.db, entry.key, TypeContext::default())
             })
             .collect();
+        let input_subject_ty = subject_ty;
         self.analyze_pattern_subject_arms(
             subject_ty,
             OriginalSubjectPreservation::EquivalentTypes,
             |analyzer, original_subject_ty, subject_ty, observations| {
+                let observed_subject_ty = if observed_subject_ty == input_subject_ty {
+                    original_subject_ty
+                } else {
+                    observed_subject_ty
+                };
                 let narrowed_subject_ty =
                     analyzer.intersect_types(subject_ty, mapping_pattern_type(analyzer.db));
                 if narrowed_subject_ty.is_never() {
@@ -2055,14 +2067,14 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                         analyzer.mapping_pattern_value_type_for_arm(subject_ty, *key_ty)
                     })
                     .collect();
-                let original_value_types: Option<Vec<_>> = (original_subject_ty != subject_ty)
+                let observed_value_types: Option<Vec<_>> = (observed_subject_ty != subject_ty)
                     .then(|| {
                         kind.entries
                             .iter()
                             .zip(&key_types)
                             .map(|(_, key_ty)| {
                                 analyzer.mapping_pattern_value_type_for_arm(
-                                    original_subject_ty,
+                                    observed_subject_ty,
                                     *key_ty,
                                 )
                             })
@@ -2070,30 +2082,29 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     })
                     .flatten();
                 let value_types = value_types?;
-                let observed_value_types = original_value_types.as_ref().unwrap_or(&value_types);
-                for (entry, value_ty) in kind
+                let observed_value_types = observed_value_types.as_ref().unwrap_or(&value_types);
+                let mut bindings = BTreeMap::new();
+                let mut tested_typevars = analyzer.tested_subject_typevars(observed_subject_ty);
+                for ((entry, value_ty), observed_value_ty) in kind
                     .entries
                     .iter()
+                    .zip(value_types.iter().copied())
                     .zip(observed_value_types.iter().copied())
                 {
-                    if Self::pattern_observes_subject(&entry.pattern) {
-                        observations.observe_subject_type(
-                            analyzer.db,
-                            value_ty,
-                            Self::pattern_tests_subject(&entry.pattern),
-                        );
-                    }
-                }
-                if kind.rest.is_some() {
+                    let mut child = analyzer.analyze_successful_pattern_with_observed_subject(
+                        &entry.pattern,
+                        value_ty,
+                        observed_value_ty,
+                    );
                     observations.observe_subject_type(
                         analyzer.db,
-                        analyzer.mapping_pattern_rest_type_for_arm(original_subject_ty),
-                        false,
+                        observed_value_ty,
+                        &child.tested_typevars,
                     );
-                }
-                let mut bindings = BTreeMap::new();
-                for (entry, value_ty) in kind.entries.iter().zip(value_types) {
-                    let mut child = analyzer.analyze_successful_pattern(&entry.pattern, value_ty);
+                    analyzer.merge_tested_typevars(
+                        &mut tested_typevars,
+                        child.tested_typevars.iter().copied(),
+                    );
                     if child.matched_subject_ty.is_never() {
                         return None;
                     }
@@ -2106,6 +2117,11 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     .as_ref()
                     .and_then(|name| analyzer.places().symbol_id(name.as_str()))
                 {
+                    observations.observe_subject_type(
+                        analyzer.db,
+                        analyzer.mapping_pattern_rest_type_for_arm(observed_subject_ty),
+                        &[],
+                    );
                     Self::merge_binding(
                         &mut bindings,
                         place.into(),
@@ -2119,6 +2135,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     matched_subject_ty: narrowed_subject_ty,
                     stable_subject_ty: narrowed_subject_ty,
                     bindings,
+                    tested_typevars,
                 })
             },
         )
