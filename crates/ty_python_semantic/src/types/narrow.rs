@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry, hash_map::Entry
 use crate::Db;
 use crate::reachability::{narrow_type_by_constraint, type_narrowed_by_previous_patterns};
 use crate::subscript::PyIndex;
-use crate::types::cyclic::ActiveRecursionDetector;
 use crate::types::function::KnownFunction;
 use crate::types::infer::{ExpressionInference, infer_same_file_expression_type};
 use crate::types::special_form::TypeQualifier;
@@ -36,10 +35,12 @@ use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::is_identifier;
 
+use super::TypeMapping;
 use super::UnionType;
 use super::enums::enum_metadata;
 use super::equality::{evaluate_type_equality, evaluate_type_inequality, may_compare_equal};
-use super::visitor::{TypeKind, TypeVisitor, walk_non_atomic_type};
+use super::generics::ApplySpecialization;
+use super::visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion_guard};
 use itertools::Itertools;
 use ruff_python_ast as ast;
 use ruff_python_ast::{BoolOp, ExprBoolOp};
@@ -380,6 +381,87 @@ struct PatternSuccessResult<'db> {
     /// and indexed element types, but later mutation can invalidate those facts.
     stable_subject_ty: Type<'db>,
     bindings: BTreeMap<ScopedPlaceId, PatternBindingTypes<'db>>,
+}
+
+/// Constrained type variables observed in the subjects of sibling patterns.
+///
+/// A constrained type variable must use the same constraint everywhere. Pattern analysis expands
+/// variables observed by more than one sibling when at least one sibling tests its subject. This
+/// prevents a test in one pattern from selecting a different constraint than a test or capture in
+/// another pattern.
+#[derive(Default)]
+struct ConstrainedTypeVarObservations<'db> {
+    typevars: SmallVec<[ConstrainedTypeVarObservation<'db>; 2]>,
+}
+
+struct ConstrainedTypeVarObservation<'db> {
+    typevar: BoundTypeVarInstance<'db>,
+    repeated: bool,
+    tested: bool,
+}
+
+impl<'db> ConstrainedTypeVarObservations<'db> {
+    fn observe_subject_type(&mut self, db: &'db dyn Db, subject_ty: Type<'db>, tested: bool) {
+        let collector = ConstrainedTypeVarCollector::default();
+        collector.visit_type(db, subject_ty);
+        for typevar in collector.typevars.into_inner() {
+            if let Some(observation) = self
+                .typevars
+                .iter_mut()
+                .find(|observation| observation.typevar.is_same_typevar_as(db, typevar))
+            {
+                observation.repeated = true;
+                observation.tested |= tested;
+            } else {
+                self.typevars.push(ConstrainedTypeVarObservation {
+                    typevar,
+                    repeated: false,
+                    tested,
+                });
+            }
+        }
+    }
+
+    fn correlated(self) -> SmallVec<[BoundTypeVarInstance<'db>; 2]> {
+        self.typevars
+            .into_iter()
+            .filter_map(|observation| {
+                (observation.repeated && observation.tested).then_some(observation.typevar)
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct ConstrainedTypeVarCollector<'db> {
+    typevars: RefCell<SmallVec<[BoundTypeVarInstance<'db>; 2]>>,
+    recursion_guard: TypeCollector<'db>,
+}
+
+impl<'db> TypeVisitor<'db> for ConstrainedTypeVarCollector<'db> {
+    fn should_visit_lazy_type_attributes(&self) -> bool {
+        false
+    }
+
+    fn visit_bound_type_var_type(&self, db: &'db dyn Db, bound_typevar: BoundTypeVarInstance<'db>) {
+        if bound_typevar.typevar(db).constraints(db).is_some()
+            && !self
+                .typevars
+                .borrow()
+                .iter()
+                .any(|existing| existing.is_same_typevar_as(db, bound_typevar))
+        {
+            self.typevars.borrow_mut().push(bound_typevar);
+        }
+    }
+
+    fn visit_type_alias_type(&self, db: &'db dyn Db, type_alias: TypeAliasType<'db>) {
+        self.visit_type(db, type_alias.value_type(db));
+    }
+
+    fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
+        walk_type_with_recursion_guard(db, ty, self, &self.recursion_guard);
+    }
 }
 
 #[derive(Clone)]
@@ -1465,12 +1547,34 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         }
     }
 
+    fn pattern_observes_subject(pattern: &PatternPredicateKind<'_>) -> bool {
+        match pattern {
+            PatternPredicateKind::As(pattern, name) => pattern.is_some() || name.is_some(),
+            PatternPredicateKind::Star(name) => name.is_some(),
+            PatternPredicateKind::Or(patterns) => {
+                patterns.iter().any(Self::pattern_observes_subject)
+            }
+            _ => true,
+        }
+    }
+
+    fn pattern_tests_subject(pattern: &PatternPredicateKind<'_>) -> bool {
+        match pattern {
+            PatternPredicateKind::As(pattern, _) => {
+                pattern.as_deref().is_some_and(Self::pattern_tests_subject)
+            }
+            PatternPredicateKind::Star(_) => false,
+            PatternPredicateKind::Or(patterns) => patterns.iter().any(Self::pattern_tests_subject),
+            _ => true,
+        }
+    }
+
     fn analyze_successful_or_pattern(
         &self,
         patterns: &[PatternPredicateKind<'db>],
         subject_ty: Type<'db>,
     ) -> PatternSuccessResult<'db> {
-        self.analyze_pattern_subject_arms(subject_ty, |analyzer, subject_ty| {
+        self.analyze_pattern_subject_arms(subject_ty, |analyzer, _, subject_ty, _| {
             Some(analyzer.analyze_successful_or_pattern_arm(patterns, subject_ty))
         })
     }
@@ -1624,45 +1728,71 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     ) -> PatternSuccessResult<'db> {
         let target_len = Self::sequence_pattern_target_len(kind);
         let sequence_ty = necessary_sequence_pattern_type(self.db, kind);
-        self.analyze_pattern_subject_arms(subject_ty, |analyzer, subject_ty| {
-            let (narrowed_subject_ty, element_types) =
-                analyzer.sequence_pattern_arm(subject_ty, target_len, sequence_ty)?;
-            let mut bindings = BTreeMap::new();
-            let mut matched_element_types = Vec::with_capacity(kind.patterns.len());
-            let mut stable_element_types = Vec::with_capacity(kind.patterns.len());
-            for (pattern, element_ty) in kind.patterns.iter().zip(element_types) {
-                let mut child = analyzer.analyze_successful_pattern(pattern, element_ty);
-                if child.matched_subject_ty.is_never() {
-                    return None;
+        self.analyze_pattern_subject_arms(
+            subject_ty,
+            |analyzer, original_subject_ty, subject_ty, observations| {
+                let (narrowed_subject_ty, element_types) =
+                    analyzer.sequence_pattern_arm(subject_ty, target_len, sequence_ty)?;
+                let original_element_types = if original_subject_ty == subject_ty {
+                    None
+                } else {
+                    analyzer
+                        .sequence_pattern_arm(original_subject_ty, target_len, sequence_ty)
+                        .map(|(_, element_types)| element_types)
+                };
+                let observed_element_types =
+                    original_element_types.as_ref().unwrap_or(&element_types);
+                for (pattern, element_ty) in kind
+                    .patterns
+                    .iter()
+                    .zip(observed_element_types.iter().copied())
+                {
+                    if Self::pattern_observes_subject(pattern) {
+                        observations.observe_subject_type(
+                            analyzer.db,
+                            element_ty,
+                            Self::pattern_tests_subject(pattern),
+                        );
+                    }
                 }
-                matched_element_types.push(child.matched_subject_ty);
-                stable_element_types.push(child.stable_subject_ty);
-                Self::demote_subject_bindings(&mut child.bindings);
-                Self::merge_bindings(&mut bindings, child.bindings);
-            }
-            let matched_subject_ty = analyzer.successful_sequence_subject_type(
-                kind,
-                subject_ty,
-                narrowed_subject_ty,
-                &matched_element_types,
-            );
-            let stable_subject_ty = if subject_ty.exact_tuple_instance_spec(analyzer.db).is_some() {
-                analyzer.intersect_types(
+                let mut bindings = BTreeMap::new();
+                let mut matched_element_types = Vec::with_capacity(kind.patterns.len());
+                let mut stable_element_types = Vec::with_capacity(kind.patterns.len());
+                for (pattern, element_ty) in kind.patterns.iter().zip(element_types) {
+                    let mut child = analyzer.analyze_successful_pattern(pattern, element_ty);
+                    if child.matched_subject_ty.is_never() {
+                        return None;
+                    }
+                    matched_element_types.push(child.matched_subject_ty);
+                    stable_element_types.push(child.stable_subject_ty);
+                    Self::demote_subject_bindings(&mut child.bindings);
+                    Self::merge_bindings(&mut bindings, child.bindings);
+                }
+                let matched_subject_ty = analyzer.successful_sequence_subject_type(
+                    kind,
                     subject_ty,
-                    analyzer.successful_sequence_pattern_type(kind, &stable_element_types),
-                )
-            } else {
-                analyzer.intersect_types(
-                    subject_ty,
-                    sequence_pattern_type_builder(analyzer.db).build(),
-                )
-            };
-            Some(PatternSuccessResult {
-                matched_subject_ty,
-                stable_subject_ty,
-                bindings,
-            })
-        })
+                    narrowed_subject_ty,
+                    &matched_element_types,
+                );
+                let stable_subject_ty =
+                    if subject_ty.exact_tuple_instance_spec(analyzer.db).is_some() {
+                        analyzer.intersect_types(
+                            subject_ty,
+                            analyzer.successful_sequence_pattern_type(kind, &stable_element_types),
+                        )
+                    } else {
+                        analyzer.intersect_types(
+                            subject_ty,
+                            sequence_pattern_type_builder(analyzer.db).build(),
+                        )
+                    };
+                Some(PatternSuccessResult {
+                    matched_subject_ty,
+                    stable_subject_ty,
+                    bindings,
+                })
+            },
+        )
     }
 
     /// Return the type established while a sequence pattern is being evaluated.
@@ -1735,13 +1865,21 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     fn analyze_pattern_subject_arms(
         &self,
         subject_ty: Type<'db>,
-        analyze_arm: impl Fn(&Self, Type<'db>) -> Option<PatternSuccessResult<'db>>,
+        analyze_arm: impl Fn(
+            &Self,
+            Type<'db>,
+            Type<'db>,
+            &mut ConstrainedTypeVarObservations<'db>,
+        ) -> Option<PatternSuccessResult<'db>>,
     ) -> PatternSuccessResult<'db> {
         // Analyze the original subject to preserve type-variable identity in the result. The
         // consistent substitutions then filter out combinations that no legal specialization can
         // produce, without replacing the original type variable in successful bindings.
-        let mut result = self.analyze_pattern_subject_arms_impl(subject_ty, &analyze_arm);
-        let Some(expanded_subject_types) = self.expand_constrained_typevars(subject_ty) else {
+        let (mut result, observations) =
+            self.analyze_pattern_subject_arms_impl(subject_ty, &analyze_arm);
+        let typevars = observations.correlated();
+        let Some(expanded_subject_types) = self.expand_constrained_typevars(subject_ty, &typevars)
+        else {
             return result;
         };
 
@@ -1751,7 +1889,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             bindings: BTreeMap::new(),
         };
         for expanded_subject_ty in expanded_subject_types {
-            let expanded_result =
+            let (expanded_result, _) =
                 self.analyze_pattern_subject_arms_impl(expanded_subject_ty, &analyze_arm);
             filtering_result.matched_subject_ty = UnionType::from_two_elements(
                 self.db,
@@ -1769,10 +1907,12 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         result.matched_subject_ty = self.typevar_preserving_intersection(
             result.matched_subject_ty,
             filtering_result.matched_subject_ty,
+            &typevars,
         );
         result.stable_subject_ty = self.typevar_preserving_intersection(
             result.stable_subject_ty,
             filtering_result.stable_subject_ty,
+            &typevars,
         );
         result.bindings.retain(|place, binding| {
             let filtering_ty = filtering_result
@@ -1781,7 +1921,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 .map_or(Type::Never, |binding| binding.ty(self.db));
             for contribution in &mut binding.contributions {
                 contribution.ty =
-                    self.typevar_preserving_intersection(contribution.ty, filtering_ty);
+                    self.typevar_preserving_intersection(contribution.ty, filtering_ty, &typevars);
             }
             binding
                 .contributions
@@ -1794,8 +1934,16 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     fn analyze_pattern_subject_arms_impl(
         &self,
         subject_ty: Type<'db>,
-        analyze_arm: &impl Fn(&Self, Type<'db>) -> Option<PatternSuccessResult<'db>>,
-    ) -> PatternSuccessResult<'db> {
+        analyze_arm: &impl Fn(
+            &Self,
+            Type<'db>,
+            Type<'db>,
+            &mut ConstrainedTypeVarObservations<'db>,
+        ) -> Option<PatternSuccessResult<'db>>,
+    ) -> (
+        PatternSuccessResult<'db>,
+        ConstrainedTypeVarObservations<'db>,
+    ) {
         let subject_arms = self.match_pattern_subject_arms(subject_ty);
         let grouped_arms = subject_arms
             .into_iter()
@@ -1803,6 +1951,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         let mut matched_subject_types = UnionBuilder::new(self.db);
         let mut stable_subject_types = UnionBuilder::new(self.db);
         let mut bindings = BTreeMap::new();
+        let mut observations = ConstrainedTypeVarObservations::default();
 
         for (original_subject_ty, arms) in &grouped_arms {
             let mut matched_types = UnionBuilder::new(self.db);
@@ -1810,7 +1959,12 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             let mut arm_bindings = BTreeMap::new();
 
             for (_, filtering_subject_ty) in arms {
-                if let Some(arm) = analyze_arm(self, filtering_subject_ty) {
+                if let Some(arm) = analyze_arm(
+                    self,
+                    original_subject_ty,
+                    filtering_subject_ty,
+                    &mut observations,
+                ) {
                     matched_types.add_in_place(arm.matched_subject_ty);
                     stable_types.add_in_place(arm.stable_subject_ty);
                     Self::merge_bindings(&mut arm_bindings, arm.bindings);
@@ -1835,11 +1989,14 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             );
         }
 
-        PatternSuccessResult {
-            matched_subject_ty: matched_subject_types.build(),
-            stable_subject_ty: stable_subject_types.build(),
-            bindings,
-        }
+        (
+            PatternSuccessResult {
+                matched_subject_ty: matched_subject_types.build(),
+                stable_subject_ty: stable_subject_types.build(),
+                bindings,
+            },
+            observations,
+        )
     }
 
     /// Apply a filtering type without replacing an equivalent original type-variable domain.
@@ -1847,15 +2004,18 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         &self,
         original_ty: Type<'db>,
         filtering_ty: Type<'db>,
+        typevars: &[BoundTypeVarInstance<'db>],
     ) -> Type<'db> {
-        let flattened_original_ty = self.expand_constrained_typevars(original_ty).map_or_else(
-            || {
-                original_ty
-                    .flatten_typevars(self.db)
-                    .resolve_type_alias(self.db)
-            },
-            |expanded| UnionType::from_elements(self.db, expanded),
-        );
+        let flattened_original_ty = self
+            .expand_constrained_typevars(original_ty, typevars)
+            .map_or_else(
+                || {
+                    original_ty
+                        .flatten_typevars(self.db)
+                        .resolve_type_alias(self.db)
+                },
+                |expanded| UnionType::from_elements(self.db, expanded),
+            );
         if original_ty.has_typevar(self.db)
             && filtering_ty.is_equivalent_to(self.db, flattened_original_ty)
         {
@@ -1921,80 +2081,24 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         arms
     }
 
-    /// Expand constrained type variables consistently across the complete subject type.
+    /// Expand correlated constrained type variables consistently across the complete subject type.
     ///
     /// A constrained type variable chooses one constraint for every occurrence. For example,
     /// `tuple[T, T]` for `T = TypeVar("T", A, B)` expands to `tuple[A, A] | tuple[B, B]`, not the
-    /// Cartesian product of independently expanding each tuple element. A variable that occurs only
-    /// once does not correlate separate matched values, so expanding it adds no precision. A bounded
-    /// type variable is deliberately not substituted here because it can specialize to its union
-    /// bound itself.
+    /// Cartesian product of independently expanding each tuple element. Callers identify correlated
+    /// variables from the types passed to sibling patterns, rather than from their occurrence count
+    /// in the subject type. For example, the single `T` in `list[T]` supplies every element pattern.
+    /// A bounded type variable is deliberately not substituted here because it can specialize to its
+    /// union bound itself.
     ///
-    /// Return `None` if there are no repeated constrained type variables or if expanding all of them
+    /// Return `None` if there are no correlated constrained type variables or if expanding all of them
     /// would exceed [`MAX_CONSTRAINED_TYPEVAR_EXPANSIONS`]. In either case, the caller keeps the
     /// conservative result computed from the original subject type.
     fn expand_constrained_typevars(
         &self,
         subject_ty: Type<'db>,
+        typevars: &[BoundTypeVarInstance<'db>],
     ) -> Option<SmallVec<[Type<'db>; 2]>> {
-        #[derive(Default)]
-        struct ConstrainedTypeVars<'db> {
-            typevars: RefCell<SmallVec<[(BoundTypeVarInstance<'db>, bool); 2]>>,
-            recursion_guard: ActiveRecursionDetector<Type<'db>>,
-        }
-
-        impl<'db> TypeVisitor<'db> for ConstrainedTypeVars<'db> {
-            fn should_visit_lazy_type_attributes(&self) -> bool {
-                false
-            }
-
-            fn visit_bound_type_var_type(
-                &self,
-                db: &'db dyn Db,
-                bound_typevar: BoundTypeVarInstance<'db>,
-            ) {
-                if bound_typevar.typevar(db).constraints(db).is_none() {
-                    return;
-                }
-
-                let mut typevars = self.typevars.borrow_mut();
-                if let Some((_, repeated)) = typevars
-                    .iter_mut()
-                    .find(|(existing, _)| existing.is_same_typevar_as(db, bound_typevar))
-                {
-                    *repeated = true;
-                } else {
-                    typevars.push((bound_typevar, false));
-                }
-            }
-
-            fn visit_type_alias_type(&self, db: &'db dyn Db, type_alias: TypeAliasType<'db>) {
-                // Generic aliases can introduce repeated occurrences of a constrained type
-                // variable, but other lazily inferred type attributes are irrelevant here.
-                self.visit_type(db, type_alias.value_type(db));
-            }
-
-            fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
-                self.recursion_guard.visit(
-                    &ty,
-                    || {},
-                    || match TypeKind::from(ty) {
-                        TypeKind::Atomic => {}
-                        TypeKind::NonAtomic(ty) => walk_non_atomic_type(db, ty, self),
-                    },
-                );
-            }
-        }
-
-        let collector = ConstrainedTypeVars::default();
-        collector.visit_type(self.db, subject_ty);
-
-        let typevars: SmallVec<[_; 2]> = collector
-            .typevars
-            .into_inner()
-            .into_iter()
-            .filter_map(|(typevar, repeated)| repeated.then_some(typevar))
-            .collect();
         if typevars.is_empty() {
             return None;
         }
@@ -2008,19 +2112,38 @@ impl<'db> PatternSuccessAnalyzer<'db> {
 
         let mut expanded: SmallVec<[Type<'db>; 2]> = SmallVec::with_capacity(expansion_count);
         expanded.push(subject_ty);
-        for typevar in typevars {
+        for typevar in typevars.iter().copied() {
             let Some(constraints) = typevar.typevar(self.db).constraints(self.db) else {
                 continue;
             };
             let mut next: SmallVec<[Type<'db>; 2]> = SmallVec::with_capacity(expansion_count);
             for subject_ty in expanded {
                 next.extend(constraints.iter().map(|constraint| {
-                    subject_ty.substitute_one_typevar(self.db, typevar, *constraint)
+                    self.substitute_constrained_typevar(subject_ty, typevar, *constraint)
                 }));
             }
             expanded = next;
         }
         Some(expanded)
+    }
+
+    /// Substitute a constrained type variable without expanding a recursive generic alias.
+    fn substitute_constrained_typevar(
+        &self,
+        subject_ty: Type<'db>,
+        typevar: BoundTypeVarInstance<'db>,
+        constraint: Type<'db>,
+    ) -> Type<'db> {
+        let Type::TypeAlias(alias) = subject_ty else {
+            return subject_ty.substitute_one_typevar(self.db, typevar, constraint);
+        };
+        let Some(specialization) = alias.specialization(self.db) else {
+            return subject_ty.substitute_one_typevar(self.db, typevar, constraint);
+        };
+        let mapping =
+            TypeMapping::ApplySpecialization(ApplySpecialization::Single(typevar, constraint));
+        let specialization = specialization.apply_type_mapping(self.db, &mapping);
+        Type::TypeAlias(alias.apply_specialization(self.db, |_| specialization))
     }
 
     fn sequence_pattern_target_len(kind: &SequencePatternPredicateKind<'db>) -> TupleLength {

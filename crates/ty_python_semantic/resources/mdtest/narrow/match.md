@@ -393,6 +393,7 @@ class AliasB: ...
 AliasT = TypeVar("AliasT", AliasA, AliasB)
 
 type Pair[T] = tuple[T, T]
+type Tree[T] = T | tuple[Tree[T], Tree[T]]
 
 def test_generic_alias_preserves_constrained_typevar_correlation(
     value: Pair[AliasT],
@@ -400,6 +401,17 @@ def test_generic_alias_preserves_constrained_typevar_correlation(
     match value:
         case [AliasA() as item, AliasB()]:
             # Both elements have the same specialization, so this branch is impossible.
+            reveal_type(item)  # revealed: Never
+            return item
+        case _:
+            raise ValueError
+
+def test_recursive_alias_preserves_constrained_typevar_correlation(
+    value: Tree[AliasT],
+) -> AliasB:
+    match value:
+        case [AliasA() as item, AliasB()]:
+            # Both nodes have the same specialization, so this branch is impossible.
             reveal_type(item)  # revealed: Never
             return item
         case _:
@@ -682,6 +694,17 @@ def test_repeated_constrained_typevar_uses_one_constraint(
         case _:
             raise ValueError
 
+def test_homogeneous_sequence_uses_one_typevar_constraint(
+    value: list[BoundChoiceT],
+) -> BoundB:
+    match value:
+        case [BoundA() as item, BoundB()]:
+            # Every element has the same specialization, so this branch is impossible.
+            reveal_type(item)  # revealed: Never
+            return item
+        case _:
+            raise ValueError
+
 def test_repeated_constrained_typevar_refines_sibling_capture(
     value: tuple[BoundChoiceT, BoundChoiceT],
 ) -> BoundA:
@@ -740,7 +763,7 @@ def test_large_correlated_constrained_typevar_product_falls_back(
     ],
 ) -> None:
     match value:
-        case [BoundA(), first, BoundA(), _, BoundA(), _, BoundA(), _]:
+        case [BoundA(), first, BoundA(), second, BoundA(), third, BoundA(), fourth]:
             # The 81 possible combinations exceed the expansion limit.
             # revealed: ExpansionChoice0T@test_large_correlated_constrained_typevar_product_falls_back
             reveal_type(first)
