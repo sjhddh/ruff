@@ -371,6 +371,41 @@ def test_match_capture_filters_constrained_typevar_members(value: MatchPairT) ->
             reveal_type(item)  # revealed: int
 ```
 
+## Captures through generic aliases
+
+Constrained type variables keep the same specialization at every occurrence, including when those
+occurrences are introduced by a generic type alias.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import TypeVar, final
+
+@final
+class AliasA: ...
+
+@final
+class AliasB: ...
+
+AliasT = TypeVar("AliasT", AliasA, AliasB)
+
+type Pair[T] = tuple[T, T]
+
+def test_generic_alias_preserves_constrained_typevar_correlation(
+    value: Pair[AliasT],
+) -> AliasB:
+    match value:
+        case [AliasA() as item, AliasB()]:
+            # Both elements have the same specialization, so this branch is impossible.
+            reveal_type(item)  # revealed: Never
+            return item
+        case _:
+            raise ValueError
+```
+
 ## Pattern aliases
 
 An `as` pattern binds the original matched value. The binding keeps facts already known about the

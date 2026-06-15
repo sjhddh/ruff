@@ -15,11 +15,11 @@ use crate::types::typed_dict::{
 use crate::types::{
     BoundTypeVarInstance, CallableType, ClassBase, ClassLiteral, ClassType, IntersectionBuilder,
     IntersectionType, KnownClass, KnownInstanceType, LiteralValueTypeKind, Parameter, Parameters,
-    Signature, SpecialFormType, SubclassOfInner, SubclassOfType, Truthiness, Type, TypeContext,
-    TypeVarBoundOrConstraints, UnionBuilder, callable_pattern_type, definite_match_pattern_type,
-    definite_sequence_pattern_type, exact_sequence_pattern_type, infer_expression_types,
-    mapping_pattern_type, sequence_pattern_type_builder, singleton_pattern_type,
-    starred_sequence_pattern_type,
+    Signature, SpecialFormType, SubclassOfInner, SubclassOfType, Truthiness, Type, TypeAliasType,
+    TypeContext, TypeVarBoundOrConstraints, UnionBuilder, callable_pattern_type,
+    definite_match_pattern_type, definite_sequence_pattern_type, exact_sequence_pattern_type,
+    infer_expression_types, mapping_pattern_type, sequence_pattern_type_builder,
+    singleton_pattern_type, starred_sequence_pattern_type,
 };
 use ty_python_core::expression::Expression;
 use ty_python_core::frozen::FrozenMap;
@@ -1959,6 +1959,12 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 {
                     self.typevars.borrow_mut().push(bound_typevar);
                 }
+            }
+
+            fn visit_type_alias_type(&self, db: &'db dyn Db, type_alias: TypeAliasType<'db>) {
+                // Generic aliases can introduce repeated occurrences of a constrained type
+                // variable, but other lazily inferred type attributes are irrelevant here.
+                self.visit_type(db, type_alias.value_type(db));
             }
 
             fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
