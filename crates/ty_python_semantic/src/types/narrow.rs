@@ -528,6 +528,12 @@ enum PatternValueSource {
     Extracted,
 }
 
+#[derive(Clone, Copy)]
+enum OriginalTypePreservation {
+    EquivalentTypes,
+    TypeVariablesOnly,
+}
+
 impl<'db> PatternBindingTypes<'db> {
     fn subject(subject_ty: Type<'db>) -> Self {
         Self {
@@ -1647,14 +1653,22 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         subject_ty: Type<'db>,
         observed_subject_ty: Type<'db>,
     ) -> PatternSuccessResult<'db> {
-        self.analyze_pattern_subject_arms(subject_ty, |analyzer, original_subject_ty, arm_ty, _| {
-            let observed_arm_ty = if observed_subject_ty == subject_ty {
-                original_subject_ty
-            } else {
-                observed_subject_ty
-            };
-            Some(analyzer.analyze_successful_or_pattern_arm(patterns, arm_ty, observed_arm_ty))
-        })
+        self.analyze_pattern_subject_arms(
+            subject_ty,
+            OriginalTypePreservation::TypeVariablesOnly,
+            |analyzer, original_subject_ty, arm_ty, _| {
+                let observed_arm_ty = if observed_subject_ty == subject_ty {
+                    original_subject_ty
+                } else {
+                    observed_subject_ty
+                };
+                Some(analyzer.analyze_successful_or_pattern_arm(
+                    patterns,
+                    arm_ty,
+                    observed_arm_ty,
+                ))
+            },
+        )
     }
 
     fn analyze_successful_or_pattern_arm(
@@ -1857,7 +1871,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         };
         self.analyze_pattern_subject_arms(
             subject_ty,
-            true,
+            OriginalTypePreservation::EquivalentTypes,
             |analyzer, original_subject_ty, subject_ty, observations| {
                 let narrowed_subject_ty = analyzer.filter_class_pattern_subject_type(
                     context.class,
@@ -2019,7 +2033,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             .collect();
         self.analyze_pattern_subject_arms(
             subject_ty,
-            true,
+            OriginalTypePreservation::EquivalentTypes,
             |analyzer, original_subject_ty, subject_ty, observations| {
                 let narrowed_subject_ty =
                     analyzer.intersect_types(subject_ty, mapping_pattern_type(analyzer.db));
@@ -2138,7 +2152,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         let input_subject_ty = subject_ty;
         self.analyze_pattern_subject_arms(
             subject_ty,
-            false,
+            OriginalTypePreservation::TypeVariablesOnly,
             |analyzer, original_subject_ty, subject_ty, observations| {
                 let observed_subject_ty = if observed_subject_ty == input_subject_ty {
                     original_subject_ty
@@ -2286,7 +2300,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     fn analyze_pattern_subject_arms(
         &self,
         subject_ty: Type<'db>,
-        preserve_equivalent_type: bool,
+        preservation: OriginalTypePreservation,
         analyze_arm: impl Fn(
             &Self,
             Type<'db>,
@@ -2297,11 +2311,8 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         // Analyze the original subject to preserve type-variable identity in the result. The
         // consistent substitutions then filter out combinations that no legal specialization can
         // produce, without replacing the original type variable in successful bindings.
-        let (mut result, observations) = self.analyze_pattern_subject_arms_impl(
-            subject_ty,
-            preserve_equivalent_type,
-            &analyze_arm,
-        );
+        let (mut result, observations) =
+            self.analyze_pattern_subject_arms_impl(subject_ty, preservation, &analyze_arm);
         let typevars = observations.correlated();
         let Some(expanded_subject_types) = self.expand_constrained_typevars(subject_ty, &typevars)
         else {
@@ -2314,7 +2325,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         for expanded_subject_ty in expanded_subject_types {
             let (expanded_result, _) = self.analyze_pattern_subject_arms_impl(
                 expanded_subject_ty,
-                preserve_equivalent_type,
+                preservation,
                 &analyze_arm,
             );
             filtering_matched_subject_types.add_in_place(expanded_result.matched_subject_ty);
@@ -2358,7 +2369,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
     fn analyze_pattern_subject_arms_impl(
         &self,
         subject_ty: Type<'db>,
-        preserve_equivalent_type: bool,
+        preservation: OriginalTypePreservation,
         analyze_arm: &impl Fn(
             &Self,
             Type<'db>,
@@ -2407,7 +2418,7 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                     binding.restore_subject(self.matched_subject_type_for_original(
                         original_subject_ty,
                         subject_ty,
-                        preserve_equivalent_type,
+                        preservation,
                     ));
                 }
             }
@@ -2416,12 +2427,12 @@ impl<'db> PatternSuccessAnalyzer<'db> {
             matched_subject_types.add_in_place(self.matched_subject_type_for_original(
                 original_subject_ty,
                 matched_types.build(),
-                preserve_equivalent_type,
+                preservation,
             ));
             stable_subject_types.add_in_place(self.matched_subject_type_for_original(
                 original_subject_ty,
                 stable_types.build(),
-                preserve_equivalent_type,
+                preservation,
             ));
         }
 
@@ -2466,13 +2477,14 @@ impl<'db> PatternSuccessAnalyzer<'db> {
         &self,
         original_subject_ty: Type<'db>,
         matched_types: Type<'db>,
-        preserve_equivalent_type: bool,
+        preservation: OriginalTypePreservation,
     ) -> Type<'db> {
         let filtering_types = original_subject_ty
             .flatten_typevars(self.db)
             .resolve_type_alias(self.db);
         if matched_types.is_equivalent_to(self.db, filtering_types)
-            && (preserve_equivalent_type || original_subject_ty.has_typevar(self.db))
+            && (matches!(preservation, OriginalTypePreservation::EquivalentTypes)
+                || original_subject_ty.has_typevar(self.db))
         {
             original_subject_ty
         } else if original_subject_ty.has_typevar(self.db) {
