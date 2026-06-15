@@ -1616,10 +1616,10 @@ impl<'db> PatternSuccessAnalyzer<'db> {
                 let target_len = Self::sequence_pattern_target_len(kind);
                 let sequence_ty = necessary_sequence_pattern_type(self.db, kind);
                 for (original_subject_ty, _) in self.match_pattern_subject_arms(subject_ty) {
+                    collector.visit_tested_subject_type(self.db, original_subject_ty);
                     let Some((_, element_types)) =
                         self.sequence_pattern_arm(original_subject_ty, target_len, sequence_ty)
                     else {
-                        collector.visit_tested_subject_type(self.db, original_subject_ty);
                         continue;
                     };
                     for (pattern, element_ty) in kind.patterns.iter().zip(element_types) {

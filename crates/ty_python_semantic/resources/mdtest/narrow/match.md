@@ -438,6 +438,7 @@ def test_nested_recursive_alias_preserves_constrained_typevar_correlation(
             return item
         case _:
             raise ValueError
+
 ```
 
 ## Pattern aliases
@@ -591,6 +592,7 @@ PartiallyMatchedSequenceT = TypeVar(
     tuple[int],
     tuple[int, int],
 )
+SequenceOrStringT = TypeVar("SequenceOrStringT", tuple[int], str)
 
 def test_match_sequence_alias_preserves_bound_typevar(
     value: BoundSequenceT,
@@ -756,6 +758,16 @@ def test_nested_repeated_constrained_typevar_uses_one_constraint(
         case [[BoundA() as item], [BoundB()]]:
             # This branch is impossible even though the repeated type variable is nested.
             return item
+        case _:
+            raise ValueError
+
+def test_nested_sequence_selects_root_typevar_constraint(
+    value: tuple[SequenceOrStringT, SequenceOrStringT],
+) -> tuple[int]:
+    match value:
+        case [[_], other]:
+            # The first pattern selects the tuple constraint for both occurrences.
+            return other
         case _:
             raise ValueError
 
